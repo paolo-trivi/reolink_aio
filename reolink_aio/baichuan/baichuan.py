@@ -73,6 +73,7 @@ from .util import (
     AES_IV,
     DEFAULT_BC_PORT,
     HEADER_MAGIC,
+    REVERSED_HEADER_MAGIC,
     EncType,
     PortType,
     decrypt_baichuan,
@@ -241,6 +242,7 @@ class Baichuan:
         # payloads
         self._payload_lock: dict[tuple[int, int | None], asyncio.Lock] = {}  # one payload request at a time per (cmd_id, ch_id), ch_id None for the whole device
         self._payload_queue: dict[tuple[int, int], asyncio.Queue[bytes]] = {}  # received payload chunks per (cmd_id, full_mess_id), an empty chunk marks the end
+        self._reversed_magic_payloads: set[int] = set()  # cmd_ids of which this device sent the payload with the reversed magic header
 
     async def _connect_if_needed(self):
         """Initialize the protocol and make the connection if needed."""
@@ -631,6 +633,8 @@ class Baichuan:
         mess_id: int = int.from_bytes(data[12:16], byteorder="little")
         payload_offset = int.from_bytes(data[20:24], byteorder="little") if len_header == 24 else None
         payload_queue = self._payload_queue.get((cmd_id, mess_id))
+        if payload_queue is None and mess_id == 0 and data[0:4].hex() == REVERSED_HEADER_MAGIC:
+            payload_queue = self._reversed_magic_payload_queue(cmd_id)
 
         if payload_queue is not None and payload_offset == 0 and len(data) > len_header:
             # unencrypted payload stream without extension (payload offset 0 in the header)
@@ -674,6 +678,26 @@ class Baichuan:
             return
 
         self._parse_xml(cmd_id, rec_body, mess_id=mess_id)
+
+    def _reversed_magic_payload_queue(self, cmd_id: int) -> asyncio.Queue[bytes] | None:
+        """
+        Some old battery cameras (Argus PT over UDP) send the payload in messages with the reversed magic header and mess_id 0,
+        match those to the pending payload request of the same cmd_id if there is only one.
+        """
+        payload_queues = [queue for (queue_cmd_id, _full_mess_id), queue in self._payload_queue.items() if queue_cmd_id == cmd_id]
+        if len(payload_queues) != 1:
+            if payload_queues:
+                _LOGGER.debug(
+                    "Baichuan host %s: received cmd_id %s payload with reversed magic header and mess_id 0 while %s payload requests are pending, cannot match it",
+                    self._host,
+                    cmd_id,
+                    len(payload_queues),
+                )
+            return None
+        if cmd_id not in self._reversed_magic_payloads:
+            _LOGGER.debug("Baichuan host %s: receiving cmd_id %s payload with reversed magic header and mess_id 0", self._host, cmd_id)
+            self._reversed_magic_payloads.add(cmd_id)
+        return payload_queues[0]
 
     def webhook_push_callback(self, data: bytes) -> None:
         """Callback to parse a received message that was pushed through the webhook"""
@@ -2966,7 +2990,16 @@ class Baichuan:
         if image_size is None:
             raise UnexpectedDataError(f"Baichuan host {self._host}: Did not receive image size for snapshot channel {channel}")
 
-        if image_size != len(image):
+        if image_size != len(image) and 109 in self._reversed_magic_payloads and image.startswith(b"\xff\xd8") and b"\xff\xd9" in image:
+            # the payload with the reversed magic header does not add up to pictureSize (Argus PT), but contains the complete JPEG
+            _LOGGER.debug(
+                "Baichuan host %s: received snapshot image size %s does not match expected size %s for channel %s, using the complete JPEG",
+                self._host,
+                len(image),
+                image_size,
+                channel,
+            )
+        elif image_size != len(image):
             raise UnexpectedDataError(f"Baichuan host {self._host}: received snapshot image size {len(image)} does not match expected size {image_size} for channel {channel}")
 
         return image

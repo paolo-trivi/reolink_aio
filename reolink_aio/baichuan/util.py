@@ -13,6 +13,7 @@ from ..exceptions import InvalidParameterError
 
 DEFAULT_BC_PORT = 9000
 HEADER_MAGIC = "f0debc0a"
+REVERSED_HEADER_MAGIC = "a0cbed0f"  # 0x0fedcba0, used by some old battery cameras for payload messages (Argus PT snapshot over UDP)
 
 XML_KEY = [0x1F, 0x2D, 0x3C, 0x4B, 0x5A, 0x69, 0x78, 0xFF]
 UDP_KEY = [
